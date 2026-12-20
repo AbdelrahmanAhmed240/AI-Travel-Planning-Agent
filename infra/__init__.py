@@ -1,1 +1,1 @@
-"""Contains infrastructure utilities for centralized configuration and LLM initialization."""
+"""Contains centralized configuration and LLM initialization utilities for the AI Travel Discovery Assistant."""

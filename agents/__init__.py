@@ -1,1 +1,1 @@
-"""Contains the specialized travel agents, tools, and Supervisor workflow."""
+"""Contains places_agent, food_agent, discovery tools, and the discovery_supervisor workflow."""

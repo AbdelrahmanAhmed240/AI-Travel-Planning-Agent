@@ -1,1 +1,1 @@
-"""Contains the core Pydantic data models and deterministic budget rules."""
+"""Contains the core Pydantic data models for the AI Travel Discovery Assistant."""

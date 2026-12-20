@@ -1,42 +1,30 @@
 [
   {
+    "destination": "Paris, France",
+    "interests": "History and museums",
+    "food_preference": "Desserts",
+    "request_type": "both",
+    "notes": ""
+  },
+  {
     "destination": "Rome, Italy",
-    "days": 2,
-    "start_date": "2026-05-10",
-    "budget": 450.0,
-    "currency": "USD",
-    "travelers": 1,
-    "interests": "history and local food",
-    "notes": "Keep pace relaxed"
+    "interests": "Ancient history and architecture",
+    "food_preference": "Pizza and pasta",
+    "request_type": "both",
+    "notes": ""
   },
   {
     "destination": "Tokyo, Japan",
-    "days": 4,
-    "start_date": "2026-10-05",
-    "budget": 120000.0,
-    "currency": "JPY",
-    "travelers": 2,
-    "interests": "temples, street food, and museums",
-    "notes": "Prefer casual local dining"
+    "interests": "Technology and culture",
+    "food_preference": "Sushi",
+    "request_type": "both",
+    "notes": ""
   },
   {
     "destination": "Cairo, Egypt",
-    "days": 3,
-    "start_date": "2026-11-15",
-    "budget": 15000.0,
-    "currency": "EGP",
-    "travelers": 2,
-    "interests": "ancient landmarks and traditional Egyptian cuisine",
-    "notes": "Avoid midday heat when possible"
-  },
-  {
-    "destination": "Paris, France",
-    "days": 3,
-    "start_date": null,
-    "budget": 900.0,
-    "currency": "EUR",
-    "travelers": 1,
-    "interests": "art museums, cafes, and historic neighborhoods",
+    "interests": "Historical places and ancient Egyptian civilization",
+    "food_preference": "Traditional Egyptian food",
+    "request_type": "both",
     "notes": ""
   }
 ]

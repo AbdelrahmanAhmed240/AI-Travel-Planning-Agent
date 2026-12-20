@@ -1,0 +1,6 @@
+services:
+  discovery-assistant:
+    build: .
+    container_name: ai-travel-discovery-assistant
+    env_file:
+      - .env
