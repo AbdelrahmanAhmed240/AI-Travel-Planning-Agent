@@ -1,515 +1,280 @@
-"""Web search and nearby-place tools used by the AI Travel Discovery Assistant."""
+"""Fast web search and place lookup tools for the AI Travel Discovery Assistant."""
+from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import re
 import threading
 import time
 import unicodedata
+from urllib.parse import urlencode
 import requests
 from langchain_core.tools import tool
 from infra.config import get_settings
 
-TIMEOUT = 8
-MAX_SNIPPET_CHARS = 350
-MAX_NEARBY_PLACES = 5
-OVERPASS_MAX_RADIUS = 2500
+TIMEOUT, NOMINATIM_BUDGET_SECONDS, MAX_WEB_RESULTS, MAX_SNIPPET_CHARS, MAX_PLACES = (2, 4), 3.5, 5, 400, 5
+MAX_PLACE_DISTANCE_KM, WEB_CACHE_TTL_SECONDS, WEB_CACHE_MAX_ENTRIES, GEOCODE_CACHE_MAX_ENTRIES = 60.0, 300, 64, 256
 HEADERS = {"User-Agent": "ai-travel-discovery-assistant/1.0"}
-_BROAD_GEOAPIFY_TYPES = {"country", "state", "county", "city", "postcode"}
-_BROAD_NOMINATIM_TYPES = {
-    "country",
-    "state",
-    "county",
-    "city",
-    "town",
-    "village",
-    "municipality",
-    "postcode",
-}
+_BROAD_AREA_TYPES = {"country", "state", "county", "city", "town", "village", "municipality", "postcode"}
 _IGNORED_MATCH_TOKENS = {
-    "the", "of", "in", "at", "and", "de", "du", "da", "la", "le", "les", "des",
-    "au", "aux", "el", "al",
-    "museum", "musee", "cafe", "restaurant", "hotel", "bakery", "patisserie",
-    "shop", "bar", "bistro", "brasserie", "palace", "palais", "tower", "tour",
-    "park", "parc", "garden", "jardin", "church", "temple", "shrine", "square",
-    "place", "cathedral", "house", "maison", "center", "centre",
+    "the", "of", "in", "at", "and", "de", "du", "da", "la", "le", "les", "des", "au", "aux", "el", "al",
+    "museum", "musee", "cafe", "restaurant", "hotel", "bakery", "patisserie", "shop", "bar", "bistro",
+    "brasserie", "palace", "palais", "tower", "tour", "park", "parc", "garden", "jardin", "church", "temple",
+    "shrine", "square", "place", "cathedral", "house", "maison", "center", "centre", "fountain", "fontana",
+    "chapel", "cappella", "mosque", "citadel", "bazaar", "market", "souk", "pyramid", "pyramids", "ruins",
+    "forum", "basilica", "abbey", "castle", "chateau", "fort", "bridge", "plaza", "piazza", "street", "road",
+    "tearoom", "pizzeria", "trattoria", "osteria", "gelateria", "ramen", "sushi", "koshary", "koshari",
+    "grill", "kitchen", "coffee", "roasters",
 }
-CATEGORY_ALIASES = {
-    "attraction": "tourism.attraction,tourism.sights",
-    "attractions": "tourism.attraction,tourism.sights",
-    "museum": "entertainment.museum",
-    "museums": "entertainment.museum",
-    "restaurant": "catering.restaurant",
-    "restaurants": "catering.restaurant",
-    "food": "catering.restaurant",
-    "cafe": "catering.cafe",
-    "cafes": "catering.cafe",
-    "desserts": "catering.cafe",
+_EMPTY_METRICS: dict[str, int | float] = {
+    "tool_calls": 0, "external_requests": 0, "external_seconds": 0.0,
+    "web_search_seconds": 0.0, "place_lookup_seconds": 0.0, "cache_hits": 0,
 }
+_TOOL_METRICS, _GEOCODE_CACHE, _WEB_CACHE = dict(_EMPTY_METRICS), {}, {}
+_METRICS_LOCK, _CACHE_LOCK, _NOMINATIM_LOCK, _TLS = threading.Lock(), threading.Lock(), threading.Lock(), threading.local()
+
+def _get_session() -> requests.Session:
+    if not hasattr(_TLS, "session"):
+        _TLS.session = requests.Session()
+    return _TLS.session
 
 def _error_reason(exc: Exception) -> str:
-    """Return HTTP status code or exception type without leaking request URLs/keys."""
-    resp = getattr(exc, "response", None)
-    status = getattr(resp, "status_code", None)
+    status = getattr(getattr(exc, "response", None), "status_code", None)
     return f"HTTP {status}" if status is not None else type(exc).__name__
 
-_METRICS_LOCK = threading.Lock()
-_TOOL_METRICS = {"tool_calls": 0, "external_requests": 0, "external_seconds": 0.0}
+def _bump(**deltas: int | float) -> None:
+    with _METRICS_LOCK:
+        for k, v in deltas.items():
+            _TOOL_METRICS[k] += v
 
 def reset_tool_metrics() -> None:
     """Reset tool and external request metrics for a fresh run."""
     with _METRICS_LOCK:
-        _TOOL_METRICS["tool_calls"] = 0
-        _TOOL_METRICS["external_requests"] = 0
-        _TOOL_METRICS["external_seconds"] = 0.0
+        _TOOL_METRICS.update(_EMPTY_METRICS)
 
 def get_tool_metrics() -> dict[str, int | float]:
     """Return a snapshot of tool and external request metrics."""
     with _METRICS_LOCK:
-        return {
-            "tool_calls": _TOOL_METRICS["tool_calls"],
-            "external_requests": _TOOL_METRICS["external_requests"],
-            "external_seconds": round(_TOOL_METRICS["external_seconds"], 2),
-        }
+        return {**_TOOL_METRICS, **{k: round(_TOOL_METRICS[k], 2) for k in ("external_seconds", "web_search_seconds", "place_lookup_seconds")}}
 
-def _record_tool_call() -> None:
-    with _METRICS_LOCK:
-        _TOOL_METRICS["tool_calls"] += 1
+def _cache_get(cache: dict, key, *, ttl: float | None = None):
+    with _CACHE_LOCK:
+        val = cache.get(key)
+        if val is None or (ttl is not None and time.monotonic() >= val[0]):
+            cache.pop(key, None) if val is not None else None
+            return None
+        result = val[1] if ttl is not None else dict(val)
+    _bump(cache_hits=1)
+    return result
 
-def _record_external(elapsed: float) -> None:
-    with _METRICS_LOCK:
-        _TOOL_METRICS["external_requests"] += 1
-        _TOOL_METRICS["external_seconds"] += elapsed
+def _cache_put(cache: dict, key, value, max_entries: int, *, ttl: float | None = None) -> None:
+    with _CACHE_LOCK:
+        if len(cache) >= max_entries:
+            cache.pop(next(iter(cache)), None)
+        cache[key] = (time.monotonic() + ttl, value) if ttl is not None else dict(value)
 
-_GEOCODE_CACHE: dict[tuple[str, bool, bool], dict] = {}
-_GEOCODE_LOCK = threading.Lock()
+def build_google_maps_url(place_name: str, destination: str = "", latitude: float | None = None, longitude: float | None = None) -> str:
+    """Build a Google Maps URL using coordinates when available, else a full search query."""
+    if latitude is not None and longitude is not None:
+        return f"https://www.google.com/maps/search/?api=1&query={float(latitude):.6f},{float(longitude):.6f}"
+    base, dest = " ".join((place_name or "").split()), " ".join((destination or "").split())
+    query = f"{base}, {dest}" if dest and dest.lower() not in base.lower() and base else (dest if dest and not base else base)
+    return f"https://www.google.com/maps/search/?{urlencode({'api': '1', 'query': query})}"
 
-def _geocode_one(name: str, key: str, exact_place: bool = False) -> dict:
-    """Geocode a single place via Geoapify with a Nominatim fallback."""
-    normalized = " ".join(name.strip().lower().split())
-    cache_key = (normalized, bool(key), exact_place)
-    with _GEOCODE_LOCK:
-        if normalized and cache_key in _GEOCODE_CACHE:
-            return dict(_GEOCODE_CACHE[cache_key])
+def _normalize_tokens(text: str) -> list[str]:
+    ascii_text = "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c)).lower()
+    return [t for t in re.findall(r"[a-z0-9]+", ascii_text) if len(t) >= 2]
+
+def _is_exact_place_match(requested: str, destination: str, matched_name: str) -> bool:
+    """Return True only when distinctive tokens of the requested venue match the geocoded name."""
+    req, match = _normalize_tokens(requested), _normalize_tokens(matched_name)
+    if not req or not match:
+        return False
+    dest_set = set(_normalize_tokens(destination))
+    non_dest = [t for t in req if t not in dest_set] or req
+    distinctive = [t for t in non_dest if t not in _IGNORED_MATCH_TOKENS] or non_dest
+    hits = sum(any(rt == mt or (len(rt) >= 5 and len(mt) >= 5 and rt[:5] == mt[:5]) for mt in match) for rt in distinctive)
+    return hits / len(distinctive) >= 0.75
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = math.sin(math.radians(lat2 - lat1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+    return 12742.0 * math.asin(math.sqrt(a))
+
+def _candidate_in_destination(provider: str, candidate: dict, lat: float, lon: float, destination: str, dest_anchor: dict | None) -> bool:
+    """Reject geocoding matches outside the requested destination country or radius."""
+    addr_text = candidate.get("formatted" if provider == "geoapify" else "display_name", "")
+    cand_cc = (candidate.get("country_code", "") if provider == "geoapify" else (candidate.get("address") or {}).get("country_code", "")).strip().lower()
+    if dest_anchor:
+        anchor_cc = (dest_anchor.get("country_code") or "").strip().lower()
+        if (anchor_cc and cand_cc and anchor_cc != cand_cc) or ("lat" in dest_anchor and "lon" in dest_anchor and _haversine_km(dest_anchor["lat"], dest_anchor["lon"], lat, lon) > MAX_PLACE_DISTANCE_KM):
+            return False
+        return True
+    dest_tokens = [t for t in _normalize_tokens(destination) if len(t) >= 3]
+    return not dest_tokens or bool(set(dest_tokens) & set(_normalize_tokens(addr_text)))
+
+def _fetch_geo(query: str, key: str, limit: int, *, dest_anchor: dict | None = None, log_fallback: bool = False) -> tuple[str, list[dict]]:
+    """Query Geoapify first, falling back to Nominatim when unkeyed or on error."""
+    session = _get_session()
+    if key:
+        t0 = time.perf_counter()
+        try:
+            params: dict = {"text": query, "limit": limit, "format": "json", "lang": "en", "apiKey": key}
+            if dest_anchor and "lat" in dest_anchor and "lon" in dest_anchor:
+                params["bias"] = f"proximity:{dest_anchor['lon']},{dest_anchor['lat']}"
+            r = session.get("https://api.geoapify.com/v1/geocode/search", params=params, timeout=TIMEOUT)
+            r.raise_for_status()
+            return "geoapify", r.json().get("results", [])
+        except Exception as exc:
+            if log_fallback:
+                print(f"[Tools] Geoapify geocode failed ({_error_reason(exc)}); falling back to Nominatim...", flush=True)
+        finally:
+            _bump(external_requests=1, external_seconds=time.perf_counter() - t0)
+    with _NOMINATIM_LOCK:
+        t0 = time.perf_counter()
+        try:
+            params = {"q": query, "format": "json", "limit": limit, "addressdetails": 1, "accept-language": "en"}
+            if dest_anchor and dest_anchor.get("country_code"):
+                params["countrycodes"] = dest_anchor["country_code"]
+            r = session.get("https://nominatim.openstreetmap.org/search", params=params, headers=HEADERS, timeout=TIMEOUT)
+            r.raise_for_status()
+            res = r.json()
+            return "nominatim", res if isinstance(res, list) else []
+        except Exception as exc:
+            return "error", [{"error": _error_reason(exc)}]
+        finally:
+            _bump(external_requests=1, external_seconds=time.perf_counter() - t0)
+
+def _geocode_destination_anchor(destination: str, key: str) -> dict | None:
+    norm_dest = " ".join((destination or "").strip().lower().split())
+    if not norm_dest:
+        return None
+    cache_key = ("__dest__", bool(key), norm_dest)
+    if (cached := _cache_get(_GEOCODE_CACHE, cache_key)) is not None:
+        return cached
+    provider, results = _fetch_geo(destination, key, 1)
+    if provider == "geoapify" and not results:
+        provider, results = _fetch_geo(destination, "", 1)
+    if provider in ("geoapify", "nominatim") and results:
+        p = results[0]
+        cc = p.get("country_code") if provider == "geoapify" else (p.get("address") or {}).get("country_code")
+        anchor = {"lat": float(p["lat"]), "lon": float(p["lon"]), "country_code": str(cc or "").lower()}
+        _cache_put(_GEOCODE_CACHE, cache_key, anchor, GEOCODE_CACHE_MAX_ENTRIES)
+        return anchor
+    return None
+
+def _pick_geo_candidate(provider: str, candidates: list[dict], match_target: str, destination: str, cache_key: tuple, dest_anchor: dict | None = None) -> dict | None:
+    """Select the first valid non-broad candidate within destination bounds."""
+    addr_field, saw_outside = "formatted" if provider == "geoapify" else "display_name", False
+    for p in candidates:
+        if (p.get("result_type") in _BROAD_AREA_TYPES) if provider == "geoapify" else (p.get("addresstype") in _BROAD_AREA_TYPES or p.get("class") == "boundary"):
+            continue
+        matched_name = p.get("name") or p.get(addr_field, match_target)
+        if match_target and not _is_exact_place_match(match_target, destination, matched_name):
+            continue
+        lat, lon = float(p["lat"]), float(p["lon"])
+        if not _candidate_in_destination(provider, p, lat, lon, destination, dest_anchor):
+            saw_outside = True
+            continue
+        result = {"map_url": build_google_maps_url(matched_name, destination, lat, lon), "verified_location": True}
+        if cache_key[0]:
+            _cache_put(_GEOCODE_CACHE, cache_key, result, GEOCODE_CACHE_MAX_ENTRIES)
+        return result
+    return {"error": "Outside destination", "outside_destination": True} if saw_outside else None
+
+def _geocode_one(name: str, key: str, match_target: str, destination: str, allow_network: bool = True, dest_anchor: dict | None = None) -> dict:
+    norm = lambda s: " ".join(s.strip().lower().split())
+    cache_key = (norm(name), bool(key), f"{norm(match_target)}|{norm(destination)}")
+    if cache_key[0] and (cached := _cache_get(_GEOCODE_CACHE, cache_key)) is not None:
+        return cached
+    if not allow_network:
+        return {"error": "Lookup budget exceeded"}
+    provider, results = _fetch_geo(name, key, 3, dest_anchor=dest_anchor, log_fallback=True)
+    if provider == "error":
+        return results[0]
+    if not results:
+        return {"error": "Exact place not found in destination" if provider == "geoapify" else "Location not found"}
+    return _pick_geo_candidate(provider, results, match_target, destination, cache_key, dest_anchor) or {"error": "Exact place not found in destination"}
+
+@tool
+def lookup_places(place_names: list[str], destination: str) -> str:
+    """Return Google Maps URLs for specific places or food spots in a destination."""
+    _bump(tool_calls=1)
+    t_stage = time.perf_counter()
+    try:
+        raw_names = place_names.split(",") if isinstance(place_names, str) else list(place_names)
+        names = list(dict.fromkeys(str(x).strip() for x in raw_names if str(x).strip()))[:MAX_PLACES]
+        if not names:
+            return json.dumps({"error": "Provide at least one place name."}, separators=(",", ":"))
+        dest, api_key = (destination or "").strip(), get_settings().geoapify_api_key
+        anchor = _geocode_destination_anchor(dest, api_key) if dest else None
+
+        def _one(place: str) -> dict:
+            allow_net = bool(api_key) or (time.perf_counter() - t_stage) <= NOMINATIM_BUDGET_SECONDS
+            geo = _geocode_one(f"{place}, {dest}" if dest else place, api_key, place, dest, allow_net, anchor)
+            ok = "error" not in geo
+            return {
+                "name": place, "map_url": geo["map_url"] if ok else build_google_maps_url(place, dest),
+                "verified_location": ok, "outside_destination": False if ok else bool(geo.get("outside_destination")),
+            }
+
+        if api_key and len(names) > 1:
+            with ThreadPoolExecutor(max_workers=len(names)) as pool:
+                lookups = list(pool.map(_one, names))
+        else:
+            lookups = [_one(p) for p in names]
+        return json.dumps(lookups, separators=(",", ":"))
+    finally:
+        _bump(place_lookup_seconds=time.perf_counter() - t_stage)
+
+@tool
+def search_web(query: str) -> str:
+    """Search for destination places or restaurants matching user preferences."""
+    _bump(tool_calls=1)
+    t_stage = time.perf_counter()
+    try:
+        key, effective = get_settings().tavily_api_key, query.strip()
+        ql = effective.lower()
+        if "dessert" in ql and not any(w in ql for w in ("patisserie", "bakery", "chocolatier")):
+            effective = f"{effective} patisseries bakeries chocolatiers dessert shops"
+        norm_q = " ".join(effective.lower().split())
+        cache_key = (norm_q, bool(key))
+        if (cached := _cache_get(_WEB_CACHE, cache_key, ttl=WEB_CACHE_TTL_SECONDS)) is not None:
+            return cached
+        fmt = lambda rs, ck: "\n".join(f"- {(x.get('title') or 'Result').strip()}: {' '.join((x.get(ck) or '').split())[:MAX_SNIPPET_CHARS]}" for x in rs)
 
         if key:
             t0 = time.perf_counter()
             try:
-                r = requests.get(
-                    "https://api.geoapify.com/v1/geocode/search",
-                    params={"text": name, "limit": 1, "format": "json", "apiKey": key},
+                r = _get_session().post(
+                    "https://api.tavily.com/search",
+                    json={"api_key": key, "query": effective, "max_results": MAX_WEB_RESULTS, "search_depth": "basic", "include_answer": False},
                     timeout=TIMEOUT,
                 )
                 r.raise_for_status()
-                results = r.json().get("results", [])
-                if results:
-                    p = results[0]
-                    is_broad = exact_place and (p.get("result_type") in _BROAD_GEOAPIFY_TYPES)
-                    if not is_broad:
-                        lat, lon = float(p["lat"]), float(p["lon"])
-                        formatted = p.get("formatted", name)
-                        result = {
-                            "name": formatted,
-                            "matched_name": p.get("name") or formatted,
-                            "address": formatted,
-                            "latitude": lat,
-                            "longitude": lon,
-                            "provider": "geoapify",
-                            "map_url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}",
-                        }
-                        if normalized:
-                            _GEOCODE_CACHE[cache_key] = dict(result)
-                        return result
+                if results := r.json().get("results", []):
+                    out = fmt(results, "content")
+                    if norm_q:
+                        _cache_put(_WEB_CACHE, cache_key, out, WEB_CACHE_MAX_ENTRIES, ttl=WEB_CACHE_TTL_SECONDS)
+                    return out
             except Exception as exc:
-                print(
-                    f"[Tools] Geoapify geocode failed ({_error_reason(exc)}); falling back to Nominatim...",
-                    flush=True,
-                )
+                print(f"[Tools] Tavily search failed ({_error_reason(exc)}); falling back to DuckDuckGo...", flush=True)
             finally:
-                _record_external(time.perf_counter() - t0)
+                _bump(external_requests=1, external_seconds=time.perf_counter() - t0)
 
+        from ddgs import DDGS
         t0 = time.perf_counter()
         try:
-            r = requests.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={"q": name, "format": "json", "limit": 1},
-                headers=HEADERS,
-                timeout=TIMEOUT,
-            )
-            r.raise_for_status()
-            results = r.json()
-            if results:
-                p = results[0]
-                is_broad = exact_place and (
-                    p.get("addresstype") in _BROAD_NOMINATIM_TYPES
-                    or p.get("class") == "boundary"
-                )
-                if is_broad:
-                    return {"name": name, "error": "Exact place not found (only broad area matched)"}
-                lat, lon = float(p["lat"]), float(p["lon"])
-                display_name = p.get("display_name", name)
-                result = {
-                    "name": display_name,
-                    "matched_name": p.get("name") or display_name,
-                    "address": display_name,
-                    "latitude": lat,
-                    "longitude": lon,
-                    "provider": "nominatim",
-                    "map_url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}",
-                }
-                if normalized:
-                    _GEOCODE_CACHE[cache_key] = dict(result)
-                return result
-            return {"name": name, "error": "Location not found"}
+            with DDGS() as ddgs:
+                results = list(ddgs.text(effective, max_results=MAX_WEB_RESULTS))
+            if not results:
+                return "No results found."
+            out = fmt(results, "body")
+            if norm_q:
+                _cache_put(_WEB_CACHE, cache_key, out, WEB_CACHE_MAX_ENTRIES, ttl=WEB_CACHE_TTL_SECONDS)
+            return out
         except Exception as exc:
-            return {"name": name, "error": _error_reason(exc)}
+            return f"Search failed: {_error_reason(exc)}"
         finally:
-            _record_external(time.perf_counter() - t0)
-
-def _normalize_tokens(text: str) -> list[str]:
-    decomposed = unicodedata.normalize("NFKD", text or "")
-    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
-    return [tok for tok in re.findall(r"[a-z0-9]+", ascii_text) if len(tok) >= 2]
-
-def _tokens_match(req_tok: str, match_tok: str) -> bool:
-    if req_tok == match_tok:
-        return True
-    return len(req_tok) >= 5 and len(match_tok) >= 5 and req_tok[:5] == match_tok[:5]
-
-def _is_exact_place_match(requested: str, destination: str, matched_name: str) -> bool:
-    """Return True only when distinctive tokens of the requested venue match the geocoded name."""
-    req_tokens = _normalize_tokens(requested)
-    if not req_tokens:
-        return False
-    dest_tokens = set(_normalize_tokens(destination))
-    non_dest = [t for t in req_tokens if t not in dest_tokens] or req_tokens
-    distinctive = [t for t in non_dest if t not in _IGNORED_MATCH_TOKENS] or non_dest
-    match_tokens = _normalize_tokens(matched_name)
-    if not match_tokens:
-        return False
-    matched_count = sum(
-        1 for rt in distinctive if any(_tokens_match(rt, mt) for mt in match_tokens)
-    )
-    return matched_count / len(distinctive) >= 0.75
-
-@tool
-def lookup_places(place_names: list[str], destination: str) -> str:
-    """Look up exact addresses, coordinates, and OpenStreetMap map URLs for specific places or businesses in a destination."""
-    _record_tool_call()
-    raw_names = place_names.split(",") if isinstance(place_names, str) else list(place_names)
-    unique_names: list[str] = []
-    seen: set[str] = set()
-    for raw in raw_names:
-        cleaned = str(raw).strip()
-        key_name = cleaned.lower()
-        if cleaned and key_name not in seen:
-            seen.add(key_name)
-            unique_names.append(cleaned)
-        if len(unique_names) >= MAX_NEARBY_PLACES:
-            break
-
-    if not unique_names:
-        return json.dumps({"error": "Provide at least one place name."})
-
-    dest = (destination or "").strip()
-    api_key = get_settings().geoapify_api_key
-    lookups: list[dict] = []
-    for place in unique_names:
-        query = f"{place}, {dest}" if dest else place
-        geo = _geocode_one(query, api_key, exact_place=True)
-        if "error" in geo:
-            lookups.append(
-                {
-                    "requested_name": place,
-                    "status": "unavailable",
-                    "address": "Address unavailable",
-                    "map_url": "Map URL unavailable",
-                    "error": geo["error"],
-                }
-            )
-        elif not _is_exact_place_match(place, dest, geo["matched_name"]):
-            lookups.append(
-                {
-                    "requested_name": place,
-                    "status": "unavailable",
-                    "address": "Address unavailable",
-                    "map_url": "Map URL unavailable",
-                    "error": f"No exact venue match (closest result: {geo['matched_name']})",
-                }
-            )
-        else:
-            lookups.append(
-                {
-                    "requested_name": place,
-                    "matched_name": geo["matched_name"],
-                    "address": geo["address"],
-                    "latitude": geo["latitude"],
-                    "longitude": geo["longitude"],
-                    "map_url": geo["map_url"],
-                }
-            )
-    return json.dumps(lookups)
-
-def _format_web_results(results: list[dict], content_key: str, url_key: str) -> str:
-    lines: list[str] = []
-    for x in results:
-        title = (x.get("title") or "Result").strip()
-        raw_snippet = " ".join((x.get(content_key) or "").split())
-        snippet = raw_snippet[:MAX_SNIPPET_CHARS]
-        url = (x.get(url_key) or "").strip()
-        entry = f"- {title}\n  Snippet: {snippet}"
-        if url:
-            entry += f"\n  Source URL: {url}"
-        lines.append(entry)
-    return "\n".join(lines)
-
-@tool
-def search_web(query: str) -> str:
-    """Search the web for destination places, local food, restaurants, prices, and source URLs."""
-    _record_tool_call()
-    if key := get_settings().tavily_api_key:
-        t0 = time.perf_counter()
-        try:
-            r = requests.post(
-                "https://api.tavily.com/search",
-                json={"api_key": key, "query": query, "max_results": 4},
-                timeout=TIMEOUT,
-            )
-            r.raise_for_status()
-            results = r.json().get("results", [])
-            if results:
-                return _format_web_results(results, "content", "url")
-        except Exception as exc:
-            print(
-                f"[Tools] Tavily search failed ({_error_reason(exc)}); falling back to DuckDuckGo...",
-                flush=True,
-            )
-        finally:
-            _record_external(time.perf_counter() - t0)
-
-    from ddgs import DDGS
-
-    t0 = time.perf_counter()
-    try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=4))
-        if not results:
-            return "No results found."
-        return _format_web_results(results, "body", "href")
-    except Exception as exc:
-        return f"Search failed: {_error_reason(exc)}"
+            _bump(external_requests=1, external_seconds=time.perf_counter() - t0)
     finally:
-        _record_external(time.perf_counter() - t0)
-
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-OVERPASS_TAGS = {
-    "tourism.attraction": (("tourism", "attraction"),),
-    "tourism.sights": (("historic", "monument"), ("tourism", "viewpoint")),
-    "entertainment.museum": (("tourism", "museum"),),
-    "catering.restaurant": (("amenity", "restaurant"),),
-    "catering.cafe": (("amenity", "cafe"),),
-}
-
-def _search_overpass_places(
-    latitude: float,
-    longitude: float,
-    categories: list[str],
-    radius_m: int,
-    place_limit: int,
-) -> list[dict]:
-    """Search nearby places using the public OpenStreetMap Overpass API."""
-    tag_pairs: list[tuple[str, str]] = []
-    for cat in categories:
-        for pair in OVERPASS_TAGS.get(cat, ()):
-            if pair not in tag_pairs:
-                tag_pairs.append(pair)
-    if not tag_pairs:
-        tag_pairs = [("tourism", "attraction")]
-
-    radius = min(max(1, int(radius_m)), OVERPASS_MAX_RADIUS)
-    clauses = "".join(
-        f'nwr["{k}"="{v}"]["name"](around:{radius},{latitude},{longitude});'
-        for k, v in tag_pairs
-    )
-    query = f"[out:json][timeout:7];({clauses});out center {max(place_limit * 3, 15)};"
-
-    t0 = time.perf_counter()
-    try:
-        r = requests.post(
-            OVERPASS_URL,
-            data={"data": query},
-            headers=HEADERS,
-            timeout=TIMEOUT,
-        )
-        r.raise_for_status()
-        payload = r.json()
-    finally:
-        _record_external(time.perf_counter() - t0)
-    if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
-        raise ValueError("Malformed Overpass response")
-
-    places: list[dict] = []
-    seen: set[tuple[str, float | None, float | None]] = set()
-    for el in payload["elements"]:
-        tags = el.get("tags") or {}
-        name = str(tags.get("name") or "").strip()
-        if not name:
-            continue
-
-        center = el.get("center") or {}
-        raw_lat = el.get("lat") if el.get("lat") is not None else center.get("lat")
-        raw_lon = el.get("lon") if el.get("lon") is not None else center.get("lon")
-        try:
-            lat = float(raw_lat) if raw_lat is not None else None
-            lon = float(raw_lon) if raw_lon is not None else None
-        except (TypeError, ValueError):
-            lat, lon = None, None
-
-        key_tuple = (
-            name.lower(),
-            round(lat, 4) if lat is not None else None,
-            round(lon, 4) if lon is not None else None,
-        )
-        if key_tuple in seen:
-            continue
-        seen.add(key_tuple)
-
-        if full := str(tags.get("addr:full") or "").strip():
-            address: str | None = full
-        else:
-            street = " ".join(
-                p for p in (str(tags.get("addr:housenumber") or "").strip(), str(tags.get("addr:street") or "").strip()) if p
-            )
-            city = " ".join(
-                p for p in (str(tags.get("addr:postcode") or "").strip(), str(tags.get("addr:city") or "").strip()) if p
-            )
-            address = ", ".join(p for p in (street, city) if p) or None
-
-        item: dict = {
-            "name": name,
-            "address": address,
-            "latitude": lat,
-            "longitude": lon,
-            "map_url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}"
-            if lat is not None and lon is not None
-            else None,
-        }
-        if website := str(tags.get("website") or tags.get("contact:website") or "").strip():
-            item["website"] = website
-        places.append(item)
-        if len(places) >= place_limit:
-            break
-
-    return places
-
-@tool
-def search_nearby_places(
-    latitude: float = 0.0,
-    longitude: float = 0.0,
-    categories: str = "tourism.attraction,tourism.sights",
-    radius_m: int = 5000,
-    limit: int = 5,
-    destination: str = "",
-) -> str:
-    """Find nearby places or restaurants via Geoapify with OpenStreetMap Overpass fallback. Pass destination (geocoded automatically) or latitude/longitude, plus comma-separated categories. Supported categories: attractions, museums, restaurants, food, cafes, desserts."""
-    _record_tool_call()
-    if isinstance(radius_m, bool) or (isinstance(radius_m, float) and not radius_m.is_integer()):
-        return json.dumps({"error": "radius_m must be a positive integer."})
-    try:
-        radius = int(radius_m)
-    except (TypeError, ValueError):
-        return json.dumps({"error": "radius_m must be a positive integer."})
-    if radius <= 0:
-        return json.dumps({"error": "radius_m must be a positive integer."})
-
-    key = get_settings().geoapify_api_key
-
-    dest = destination.strip()
-    if dest and latitude == 0.0 and longitude == 0.0:
-        geo = _geocode_one(dest, key)
-        if "error" in geo:
-            return json.dumps({"error": f"Could not geocode '{dest}': {geo['error']}"})
-        latitude, longitude = float(geo["latitude"]), float(geo["longitude"])
-    elif latitude == 0.0 and longitude == 0.0:
-        return json.dumps({"error": "Provide either destination or latitude and longitude."})
-
-    place_limit = max(1, min(int(limit), MAX_NEARBY_PLACES))
-    raw_items = categories.split(",") if isinstance(categories, str) else list(categories)
-    flat_categories: list[str] = []
-    for item in raw_items:
-        token = str(item).strip().lower()
-        if not token:
-            continue
-        for part in CATEGORY_ALIASES.get(token, token).split(","):
-            cat = part.strip()
-            if cat and cat not in flat_categories:
-                flat_categories.append(cat)
-    if not flat_categories:
-        flat_categories = ["tourism.attraction", "tourism.sights"]
-
-    if key:
-        t0 = time.perf_counter()
-        try:
-            r = requests.get(
-                "https://api.geoapify.com/v2/places",
-                params={
-                    "categories": ",".join(flat_categories),
-                    "filter": f"circle:{longitude},{latitude},{radius}",
-                    "limit": place_limit,
-                    "apiKey": key,
-                },
-                timeout=TIMEOUT,
-            )
-            r.raise_for_status()
-            data = r.json()
-            if not isinstance(data, dict) or not isinstance(data.get("features", []), list):
-                raise ValueError("Malformed Geoapify response")
-            places = []
-            seen: set[tuple[str, float | None, float | None]] = set()
-            for feature in data.get("features", []):
-                props = feature.get("properties", {})
-                name = props.get("name")
-                if not name:
-                    continue
-                lat, lon = props.get("lat"), props.get("lon")
-                key_tuple = (name.strip().lower(), lat, lon)
-                if key_tuple in seen:
-                    continue
-                seen.add(key_tuple)
-                item = {
-                    "name": name,
-                    "address": props.get("formatted"),
-                    "latitude": lat,
-                    "longitude": lon,
-                    "map_url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}"
-                    if lat is not None and lon is not None
-                    else None,
-                }
-                if website := props.get("website"):
-                    item["website"] = website
-                places.append(item)
-                if len(places) >= place_limit:
-                    break
-            if places:
-                return json.dumps(places)
-            print(
-                "[Tools] Geoapify returned no places; falling back to Overpass...",
-                flush=True,
-            )
-        except Exception as exc:
-            print(
-                f"[Tools] Geoapify nearby search failed ({_error_reason(exc)}); falling back to Overpass...",
-                flush=True,
-            )
-        finally:
-            _record_external(time.perf_counter() - t0)
-
-    try:
-        places = _search_overpass_places(latitude, longitude, flat_categories, radius, place_limit)
-        if not places:
-            return "No places found."
-        return json.dumps(places)
-    except Exception as exc:
-        print(
-            f"[Tools] Overpass nearby search failed ({_error_reason(exc)}).",
-            flush=True,
-        )
-        return json.dumps({"error": f"Place search failed: {_error_reason(exc)}"})
+        _bump(web_search_seconds=time.perf_counter() - t_stage)

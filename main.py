@@ -40,13 +40,13 @@ def main() -> None:
     for step in result.trace:
         print(f"[{step.speaker} | {step.step_type}] {step.content}")
 
-    if result.response.places_recommendations:
+    if request.request_type in ("both", "places"):
         print("\n=== Places Recommendations ===")
-        print(result.response.places_recommendations)
+        print(result.response.places_recommendations or "No places recommendations were returned.")
 
-    if result.response.food_recommendations:
+    if request.request_type in ("both", "food"):
         print("\n=== Food Recommendations ===")
-        print(result.response.food_recommendations)
+        print(result.response.food_recommendations or "No food recommendations were returned.")
 
     print("\n=== Run Metadata ===")
     if result.run_id:
@@ -54,16 +54,35 @@ def main() -> None:
     if result.metrics:
         m = result.metrics
         print(f"Elapsed: {m.get('total_seconds', 0):.2f}s")
-        print(f"LLM calls: {m.get('llm_calls', 0)} ({m.get('llm_seconds', 0):.2f}s cumulative)")
+        if "llm_calls" in m:
+            print(f"LLM calls: {m['llm_calls']} ({m.get('llm_seconds', 0):.2f}s cumulative)")
+        if "gemini_calls" in m or "groq_calls" in m:
+            print(
+                f"Providers: Gemini {m.get('gemini_calls', 0)} ({m.get('gemini_seconds', 0):.2f}s) | "
+                f"Groq {m.get('groq_calls', 0)} ({m.get('groq_seconds', 0):.2f}s)"
+            )
+        if "supervisor_calls" in m:
+            print(
+                f"Agent turns: supervisor={m.get('supervisor_calls', 0)}, "
+                f"places_agent={m.get('places_agent_calls', 0)}, "
+                f"food_agent={m.get('food_agent_calls', 0)}"
+            )
         print(f"Tool calls: {m.get('tool_calls', 0)}")
+        if "web_search_seconds" in m or "place_lookup_seconds" in m:
+            print(
+                f"Web search: {m.get('web_search_seconds', 0):.2f}s | "
+                f"Place lookup: {m.get('place_lookup_seconds', 0):.2f}s | "
+                f"Cache hits: {m.get('cache_hits', 0)}"
+            )
         print(
             f"External requests: {m.get('external_requests', 0)} "
-            f"({m.get('external_seconds', 0):.2f}s cumulative)"
+            f"({m.get('external_seconds', 0):.2f}s cumulative; concurrent lookups count individually)"
         )
-        print(
-            f"Groq retries: {m.get('retry_count', 0)} "
-            f"({m.get('retry_wait_seconds', 0):.2f}s waited)"
-        )
+        if m.get("fallback_count"):
+            print(
+                f"Provider fallbacks: {m['fallback_count']} "
+                f"({m.get('fallback_seconds', 0):.2f}s waited on failed primary)"
+            )
     if settings.langsmith_tracing and settings.langsmith_api_key:
         print(f"LangSmith Project: {settings.langsmith_project}")
 
