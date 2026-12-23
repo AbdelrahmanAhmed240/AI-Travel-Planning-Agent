@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="generator" content="archify-style-standalone">
+  <title>AI Travel Discovery Assistant — Architecture</title>
+  <style>
+    :root, [data-theme="light"] {
+      --bg: #F7F4EE;
+      --surface: #FFFFFF;
+      --surface-soft: #F1EFE9;
+      --border: #E2DACB;
+      --border-strong: #CFC7B8;
+      --ink: #0B1F3A;
+      --muted: #64748B;
+      --navy: #0B1F3A;
+      --navy-icon-bg: #18365C;
+      --teal: #0F766E;
+      --teal-soft: #EAF6F4;
+      --teal-border: #B4DCD5;
+      --coral: #D4622A;
+      --coral-dark: #B84E1B;
+      --coral-soft: #FEF3EC;
+      --coral-border: #ECC7B5;
+      --prompt-sup-bg: #EDF2F7;
+      --prompt-sup-border: #CBD5E1;
+      --line: #8C9BB0;
+      --shadow: 0 8px 24px rgba(11, 31, 58, 0.08);
+      --toolbar-bg: rgba(255, 255, 255, 0.88);
+    }
+    [data-theme="dark"] {
+      --bg: #081526;
+      --surface: #0F223A;
+      --surface-soft: #0C1C31;
+      --border: #1F3654;
+      --border-strong: #2E4B70;
+      --ink: #F1F5F9;
+      --muted: #94A3B8;
+      --navy: #1A3A63;
+      --navy-icon-bg: #102845;
+      --teal: #2DD4BF;
+      --teal-soft: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.35);
+      --coral: #FB923C;
+      --coral-dark: #FDBA74;
+      --coral-soft: rgba(251, 146, 60, 0.12);
+      --coral-border: rgba(251, 146, 60, 0.36);
+      --prompt-sup-bg: #152B47;
+      --prompt-sup-border: #2E4B70;
+      --line: #64748B;
+      --shadow: 0 10px 30px rgba(0, 0, 0, 0.38);
+      --toolbar-bg: rgba(15, 34, 58, 0.88);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      display: flex;
+      flex-direction: column;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.8rem 1.4rem;
+      background: var(--toolbar-bg);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 0.65rem; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 999px;
+      background: linear-gradient(135deg, #2DD4BF, #D4622A);
+    }
+    .brand-title { font-size: 0.98rem; font-weight: 700; letter-spacing: -0.01em; }
+    .brand-tag {
+      font-size: 0.72rem; font-weight: 600; color: var(--muted);
+      padding: 0.16rem 0.56rem; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface-soft);
+    }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 0.42rem 0.78rem;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    .btn:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+    .btn-primary {
+      background: var(--teal);
+      border-color: var(--teal);
+      color: #FFFFFF;
+    }
+    [data-theme="dark"] .btn-primary { color: #06211F; }
+    .btn-primary:hover { filter: brightness(1.06); border-color: var(--teal); }
+    .zoom-readout {
+      min-width: 48px; text-align: center;
+      font-size: 0.76rem; font-weight: 600; color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .stage-wrap {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.4rem;
+      overflow: hidden;
+      cursor: grab;
+      user-select: none;
+    }
+    .stage-wrap.dragging { cursor: grabbing; }
+    .stage {
+      width: 100%;
+      max-width: 1180px;
+      transform-origin: center center;
+      transition: transform 0.12s ease-out;
+    }
+    .stage.no-ease { transition: none; }
+    svg#diagram {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 22px;
+      box-shadow: var(--shadow);
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .node { cursor: pointer; transition: opacity 0.16s ease, filter 0.16s ease; }
+    .node:hover { filter: brightness(1.03); }
+    .node.selected rect.hit { stroke-width: 2.6; }
+    .inspector {
+      position: fixed;
+      right: 1.25rem;
+      bottom: 1.25rem;
+      z-index: 30;
+      width: min(380px, calc(100vw - 2.5rem));
+      max-height: calc(100vh - 5rem);
+      overflow: auto;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      padding: 1rem 1.15rem;
+      box-shadow: var(--shadow);
+      display: none;
+    }
+    .inspector.open { display: block; }
+    .inspector.wide { width: min(560px, calc(100vw - 2.5rem)); }
+    .insp-prompt-wrap { margin-top: 0.7rem; display: none; }
+    .insp-prompt-wrap.open { display: block; }
+    .insp-prompt-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.4rem; }
+    .insp-prompt-label { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+    .insp-copy {
+      border: 1px solid var(--border); background: var(--surface-soft); color: var(--ink);
+      font-family: inherit; font-size: 0.72rem; font-weight: 600;
+      padding: 0.22rem 0.58rem; border-radius: 7px; cursor: pointer;
+    }
+    .insp-copy:hover { border-color: var(--border-strong); }
+    .insp-prompt {
+      margin: 0; padding: 0.85rem 0.95rem; border-radius: 11px;
+      background: var(--surface-soft); border: 1px solid var(--border);
+      color: var(--ink); font-family: 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 0.76rem; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+      max-height: 360px; overflow: auto;
+    }
+    .insp-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; }
+    .insp-title { font-size: 0.96rem; font-weight: 700; margin: 0; }
+    .insp-close {
+      border: none; background: transparent; color: var(--muted);
+      font-size: 1.15rem; cursor: pointer; line-height: 1; padding: 0.1rem 0.3rem;
+    }
+    .insp-file {
+      display: inline-block;
+      font-family: 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--teal);
+      background: var(--teal-soft);
+      padding: 0.18rem 0.5rem;
+      border-radius: 6px;
+      margin-bottom: 0.5rem;
+    }
+    .insp-desc { font-size: 0.84rem; line-height: 1.5; color: var(--muted); margin: 0; }
+    .hint {
+      text-align: center;
+      font-size: 0.75rem;
+      color: var(--muted);
+      padding: 0 1rem 1rem;
+    }
+    @media (max-width: 720px) {
+      .topbar { padding: 0.7rem 0.9rem; }
+      .stage-wrap { padding: 0.75rem; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-title">AI Travel Discovery Assistant</span>
+      <span class="brand-tag">Architecture</span>
+    </div>
+    <div class="controls">
+      <button class="btn" id="zoom-out" title="Zoom out">&minus;</button>
+      <span class="zoom-readout" id="zoom-val">100%</span>
+      <button class="btn" id="zoom-in" title="Zoom in">+</button>
+      <button class="btn" id="zoom-reset">Reset</button>
+      <button class="btn" id="theme-toggle">Dark</button>
+      <button class="btn" id="export-svg">SVG</button>
+      <button class="btn btn-primary" id="export-png">Export PNG (2&times;)</button>
+    </div>
+  </header>
+
+  <main class="stage-wrap" id="stage-wrap">
+    <div class="stage" id="stage">
+      <svg id="diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 840" width="1200" height="840" role="img" aria-label="AI Travel Discovery Assistant Architecture Diagram">
+        <defs>
+          <filter id="card-shadow" x="-10%" y="-15%" width="120%" height="145%">
+            <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0B1F3A" flood-opacity="0.08"/>
+          </filter>
+          <filter id="tool-shadow" x="-10%" y="-15%" width="120%" height="145%">
+            <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0B1F3A" flood-opacity="0.05"/>
+          </filter>
+          <clipPath id="ui-clip"><rect x="450" y="122" width="300" height="68" rx="16"/></clipPath>
+          <clipPath id="places-clip"><rect x="140" y="382" width="320" height="76" rx="16"/></clipPath>
+          <clipPath id="food-clip"><rect x="740" y="382" width="320" height="76" rx="16"/></clipPath>
+          <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M1.5 1.5 L8.5 5 L1.5 8.5" fill="none" stroke="var(--line)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </marker>
+          <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1.5 1.5 L8.5 5 L1.5 8.5" fill="none" stroke="var(--teal)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </marker>
+          <marker id="arrow-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1.5 1.5 L8.5 5 L1.5 8.5" fill="none" stroke="var(--coral)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </marker>
+        </defs>
+
+        <style>
+          .title { font: 700 31px 'Segoe UI', Arial, sans-serif; fill: var(--ink); letter-spacing: -0.5px; }
+          .subtitle { font: 600 13px 'Segoe UI', Arial, sans-serif; fill: var(--muted); letter-spacing: 1.3px; }
+          .label-dark { font: 700 19.5px 'Segoe UI', Arial, sans-serif; fill: var(--ink); }
+          .label-light { font: 700 19.5px 'Segoe UI', Arial, sans-serif; fill: #FFFFFF; }
+          .prompt-title { font: 700 13px 'Segoe UI', Arial, sans-serif; fill: var(--ink); }
+          .prompt-code { font: 600 11px 'Cascadia Mono', 'Consolas', monospace; fill: var(--muted); }
+          .prompt-code-teal { font: 600 11px 'Cascadia Mono', 'Consolas', monospace; fill: var(--teal); }
+          .prompt-code-coral { font: 600 11px 'Cascadia Mono', 'Consolas', monospace; fill: var(--coral-dark); }
+          .band-label { font: 700 11.5px 'Segoe UI', Arial, sans-serif; fill: var(--muted); letter-spacing: 1.05px; }
+          .same-pill { font: 600 11px 'Segoe UI', Arial, sans-serif; fill: var(--muted); }
+          .tool-places { font: 600 15px 'Cascadia Mono', 'Consolas', monospace; fill: var(--teal); }
+          .tool-food { font: 600 15px 'Cascadia Mono', 'Consolas', monospace; fill: var(--coral-dark); }
+        </style>
+
+        <!-- Canvas -->
+        <rect width="1200" height="840" fill="var(--bg)"/>
+        <rect x="28" y="24" width="1144" height="792" rx="26" fill="none" stroke="var(--border)" stroke-width="1.5"/>
+
+        <!-- Header -->
+        <text x="600" y="68" text-anchor="middle" class="title">AI Travel Discovery Assistant</text>
+        <text x="600" y="94" text-anchor="middle" class="subtitle">SYSTEM ARCHITECTURE</text>
+
+        <!-- Connectors -->
+        <line x1="600" y1="190" x2="600" y2="230" stroke="var(--line)" stroke-width="2.2" marker-end="url(#arrow)"/>
+        <line x1="770" y1="274" x2="824" y2="274" stroke="var(--muted)" stroke-width="1.7" stroke-dasharray="4 4"/>
+        <circle cx="770" cy="274" r="3" fill="var(--ink)"/>
+        <path d="M600 312 L600 340 Q600 350 590 350 L310 350 Q300 350 300 360 L300 375" fill="none" stroke="var(--line)" stroke-width="2.2" marker-end="url(#arrow)"/>
+        <path d="M600 312 L600 340 Q600 350 610 350 L890 350 Q900 350 900 360 L900 375" fill="none" stroke="var(--line)" stroke-width="2.2" marker-end="url(#arrow)"/>
+        <line x1="300" y1="458" x2="300" y2="478" stroke="var(--teal)" stroke-opacity="0.6" stroke-width="1.8" stroke-dasharray="4 3"/>
+        <line x1="900" y1="458" x2="900" y2="478" stroke="var(--coral)" stroke-opacity="0.6" stroke-width="1.8" stroke-dasharray="4 3"/>
+
+        <!-- Tools Group Frames (one under each agent) -->
+        <rect x="132" y="578" width="336" height="196" rx="20" fill="var(--teal-soft)" stroke="var(--teal-border)" stroke-width="1.4" stroke-dasharray="6 5"/>
+        <text x="300" y="601" text-anchor="middle" class="prompt-code-teal">TOOLS</text>
+
+        <rect x="732" y="578" width="336" height="196" rx="20" fill="var(--coral-soft)" stroke="var(--coral-border)" stroke-width="1.4" stroke-dasharray="6 5"/>
+        <text x="900" y="601" text-anchor="middle" class="prompt-code-coral">TOOLS</text>
+
+        <line x1="300" y1="532" x2="300" y2="572" stroke="var(--teal)" stroke-opacity="0.78" stroke-width="2" marker-end="url(#arrow-teal)"/>
+        <line x1="900" y1="532" x2="900" y2="572" stroke="var(--coral)" stroke-opacity="0.78" stroke-width="2" marker-end="url(#arrow-coral)"/>
+        <line x1="300" y1="673" x2="300" y2="692" stroke="var(--teal)" stroke-opacity="0.45" stroke-width="1.8"/>
+        <line x1="900" y1="673" x2="900" y2="692" stroke="var(--coral)" stroke-opacity="0.45" stroke-width="1.8"/>
+
+        <!-- 1. Streamlit UI -->
+        <g class="node" data-node="ui" filter="url(#card-shadow)">
+          <title>Open live app: https://aitraveldiscovery.streamlit.app/</title>
+          <rect class="hit" x="450" y="122" width="300" height="68" rx="16" fill="var(--surface)" stroke="var(--border)" stroke-width="1.5"/>
+          <rect x="450" y="122" width="300" height="5" fill="#0B1F3A" clip-path="url(#ui-clip)"/>
+          <rect x="502" y="140" width="34" height="34" rx="9" fill="var(--prompt-sup-bg)"/>
+          <rect x="509" y="149" width="20" height="16" rx="3" fill="none" stroke="var(--ink)" stroke-width="1.8"/>
+          <line x1="509" y1="154" x2="529" y2="154" stroke="var(--ink)" stroke-width="1.5"/>
+          <circle cx="513" cy="151.5" r="0.9" fill="var(--ink)"/>
+          <circle cx="516.5" cy="151.5" r="0.9" fill="var(--ink)"/>
+          <text x="552" y="164" class="label-dark">Streamlit UI</text>
+        </g>
+
+        <!-- 2. Supervisor Agent -->
+        <g class="node" data-node="supervisor" filter="url(#card-shadow)">
+          <rect class="hit" x="430" y="237" width="340" height="75" rx="16" fill="var(--navy)" stroke="var(--navy)" stroke-width="1.5"/>
+          <rect x="476" y="256" width="36" height="36" rx="10" fill="var(--navy-icon-bg)"/>
+          <circle cx="494" cy="267" r="3" fill="none" stroke="#5EEAD4" stroke-width="1.8"/>
+          <circle cx="486" cy="281" r="2.7" fill="none" stroke="#5EEAD4" stroke-width="1.8"/>
+          <circle cx="502" cy="281" r="2.7" fill="none" stroke="#5EEAD4" stroke-width="1.8"/>
+          <line x1="492.3" y1="269.6" x2="487.5" y2="278.5" stroke="#5EEAD4" stroke-width="1.6"/>
+          <line x1="495.7" y1="269.6" x2="500.5" y2="278.5" stroke="#5EEAD4" stroke-width="1.6"/>
+          <text x="528" y="281" class="label-light">Supervisor Agent</text>
+        </g>
+
+        <!-- 2P. Supervisor System Prompt -->
+        <g class="node" data-node="supervisor_prompt" filter="url(#tool-shadow)">
+          <rect class="hit" x="824" y="247" width="256" height="54" rx="13" fill="var(--prompt-sup-bg)" stroke="var(--prompt-sup-border)" stroke-width="1.4"/>
+          <rect x="840" y="261" width="26" height="26" rx="7" fill="var(--surface)" stroke="var(--prompt-sup-border)" stroke-width="1.1"/>
+          <line x1="847" y1="269" x2="859" y2="269" stroke="var(--ink)" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="847" y1="274" x2="859" y2="274" stroke="var(--ink)" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="847" y1="279" x2="854" y2="279" stroke="var(--ink)" stroke-width="1.5" stroke-linecap="round"/>
+          <text x="878" y="270" class="prompt-title">Supervisor System Prompt</text>
+          <text x="878" y="287" class="prompt-code">SUPERVISOR_PROMPT</text>
+        </g>
+
+        <!-- 3A. Places Agent (LEFT) -->
+        <g class="node" data-node="places" filter="url(#card-shadow)">
+          <rect class="hit" x="140" y="382" width="320" height="76" rx="16" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.5"/>
+          <rect x="140" y="382" width="320" height="6" fill="var(--teal)" clip-path="url(#places-clip)"/>
+          <rect x="200" y="402" width="38" height="38" rx="10" fill="var(--teal-soft)"/>
+          <path d="M219 431s-6.8-5.8-6.8-11a6.8 6.8 0 1 1 13.6 0c0 5.2-6.8 11-6.8 11z" fill="none" stroke="var(--teal)" stroke-width="1.9" stroke-linejoin="round"/>
+          <circle cx="219" cy="419.8" r="2.2" fill="none" stroke="var(--teal)" stroke-width="1.8"/>
+          <text x="256" y="428" class="label-dark">Places Agent</text>
+        </g>
+
+        <!-- 3AP. Places System Prompt -->
+        <g class="node" data-node="places_prompt" filter="url(#tool-shadow)">
+          <rect class="hit" x="156" y="478" width="288" height="54" rx="13" fill="var(--teal-soft)" stroke="var(--teal-border)" stroke-width="1.4"/>
+          <rect x="180" y="492" width="26" height="26" rx="7" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.1"/>
+          <line x1="187" y1="500" x2="199" y2="500" stroke="var(--teal)" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="187" y1="505" x2="199" y2="505" stroke="var(--teal)" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="187" y1="510" x2="194" y2="510" stroke="var(--teal)" stroke-width="1.5" stroke-linecap="round"/>
+          <text x="219" y="501" class="prompt-title">Places System Prompt</text>
+          <text x="219" y="518" class="prompt-code-teal">PLACES_PROMPT</text>
+        </g>
+
+        <!-- 3B. Food Agent (RIGHT) -->
+        <g class="node" data-node="food" filter="url(#card-shadow)">
+          <rect class="hit" x="740" y="382" width="320" height="76" rx="16" fill="var(--surface)" stroke="var(--coral-border)" stroke-width="1.5"/>
+          <rect x="740" y="382" width="320" height="6" fill="var(--coral)" clip-path="url(#food-clip)"/>
+          <rect x="806" y="402" width="38" height="38" rx="10" fill="var(--coral-soft)"/>
+          <path d="M820 411v6.5a2.8 2.8 0 0 0 2.8 2.8m0-9.3v19m2.8-19v6.5a2.8 2.8 0 0 1-2.8 2.8" fill="none" stroke="var(--coral)" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M830.5 411v19m0-19c2.8 2 3 6.3 0 9.3" fill="none" stroke="var(--coral)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <text x="862" y="428" class="label-dark">Food Agent</text>
+        </g>
+
+        <!-- 3BP. Food System Prompt -->
+        <g class="node" data-node="food_prompt" filter="url(#tool-shadow)">
+          <rect class="hit" x="756" y="478" width="288" height="54" rx="13" fill="var(--coral-soft)" stroke="var(--coral-border)" stroke-width="1.4"/>
+          <rect x="786" y="492" width="26" height="26" rx="7" fill="var(--surface)" stroke="var(--coral-border)" stroke-width="1.1"/>
+          <line x1="793" y1="500" x2="805" y2="500" stroke="var(--coral)" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="793" y1="505" x2="805" y2="505" stroke="var(--coral)" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="793" y1="510" x2="800" y2="510" stroke="var(--coral)" stroke-width="1.5" stroke-linecap="round"/>
+          <text x="825" y="501" class="prompt-title">Food System Prompt</text>
+          <text x="825" y="518" class="prompt-code-coral">FOOD_PROMPT</text>
+        </g>
+
+        <!-- 4A. Shared Tools under Places Agent -->
+        <g class="node" data-node="search_web" filter="url(#tool-shadow)">
+          <rect class="hit" x="156" y="617" width="288" height="56" rx="13" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.6"/>
+          <circle cx="236" cy="644" r="6.2" fill="none" stroke="var(--teal)" stroke-width="1.9"/>
+          <line x1="240.6" y1="648.6" x2="245.5" y2="653.5" stroke="var(--teal)" stroke-width="1.9" stroke-linecap="round"/>
+          <text x="260" y="650" class="tool-places">search_web</text>
+        </g>
+
+        <g class="node" data-node="lookup_places" filter="url(#tool-shadow)">
+          <rect class="hit" x="156" y="693" width="288" height="56" rx="13" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.6"/>
+          <path d="M236 730s-5.6-4.8-5.6-9a5.6 5.6 0 1 1 11.2 0c0 4.2-5.6 9-5.6 9z" fill="none" stroke="var(--teal)" stroke-width="1.8" stroke-linejoin="round"/>
+          <circle cx="236" cy="720.8" r="1.9" fill="var(--teal)"/>
+          <text x="256" y="726" class="tool-places">lookup_places</text>
+        </g>
+
+        <!-- 4B. Shared Tools under Food Agent -->
+        <g class="node" data-node="search_web" filter="url(#tool-shadow)">
+          <rect class="hit" x="756" y="617" width="288" height="56" rx="13" fill="var(--surface)" stroke="var(--coral-border)" stroke-width="1.6"/>
+          <circle cx="836" cy="644" r="6.2" fill="none" stroke="var(--coral)" stroke-width="1.9"/>
+          <line x1="840.6" y1="648.6" x2="845.5" y2="653.5" stroke="var(--coral)" stroke-width="1.9" stroke-linecap="round"/>
+          <text x="860" y="650" class="tool-food">search_web</text>
+        </g>
+
+        <g class="node" data-node="lookup_places" filter="url(#tool-shadow)">
+          <rect class="hit" x="756" y="693" width="288" height="56" rx="13" fill="var(--surface)" stroke="var(--coral-border)" stroke-width="1.6"/>
+          <path d="M836 730s-5.6-4.8-5.6-9a5.6 5.6 0 1 1 11.2 0c0 4.2-5.6 9-5.6 9z" fill="none" stroke="var(--coral)" stroke-width="1.8" stroke-linejoin="round"/>
+          <circle cx="836" cy="720.8" r="1.9" fill="var(--coral)"/>
+          <text x="856" y="726" class="tool-food">lookup_places</text>
+        </g>
+      </svg>
+    </div>
+  </main>
+
+  <p class="hint">Click <strong>Streamlit UI</strong> to open the live app &middot; Click any prompt to read the full text &middot; Scroll to zoom &middot; Drag to pan</p>
+
+  <aside class="inspector" id="inspector" aria-live="polite">
+    <div class="insp-head">
+      <h2 class="insp-title" id="insp-title"></h2>
+      <button class="insp-close" id="insp-close" aria-label="Close">&times;</button>
+    </div>
+    <span class="insp-file" id="insp-file"></span>
+    <p class="insp-desc" id="insp-desc"></p>
+    <div class="insp-prompt-wrap" id="insp-prompt-wrap">
+      <div class="insp-prompt-head">
+        <span class="insp-prompt-label">Full System Prompt</span>
+        <button class="insp-copy" id="insp-copy" type="button">Copy</button>
+      </div>
+      <pre class="insp-prompt" id="insp-prompt"></pre>
+    </div>
+  </aside>
+
+  <script>
+    const STREAMLIT_URL = "https://aitraveldiscovery.streamlit.app/";
+
+    const PROMPTS = {
+      supervisor_prompt: `You are discovery_supervisor for the AI Travel Discovery Assistant, coordinating \`places_agent\` and \`food_agent\`.
+Follow \`Request Type\` strictly:
+- \`places\`: call \`transfer_to_places_agent\` once.
+- \`food\`: call \`transfer_to_food_agent\` once.
+- \`both\`: call \`transfer_to_places_agent\` first; after it finishes, call \`transfer_to_food_agent\` once. Mentioning food in \`places_agent\`'s response never counts as completing \`food\`.
+Do not call the same specialist twice.`,
+      places_prompt: `You are places_agent in the AI Travel Discovery Assistant.
+Recommend up to 5 real, distinct, currently open attractions in the requested destination using ONLY the provided web search results.
+Rules:
+- Attractions and places only (no restaurants, cafes, or food places).
+- Use each site's clean, official name without parentheticals or subtitles.
+- Never list sub-structures or monuments of the same complex as separate entries (e.g., Pompey's Pillar and the Serapeum are one site).
+- Describe only accessible visitor experiences supported by the search results; do not imply palace interiors are open or freely accessible unless stated (e.g., for Montazah, focus on the gardens and palace exterior).
+- Do not guess details or include prices, estimated costs, fees, unsupported affordability claims, addresses, source URLs, maps links, or citations.
+- Prefer fewer well-supported attractions over adding uncertain ones.
+- Do not add intro/outro text or extra bold headings.
+Format per place:
+**Place name**
+Short, accurate description (1-2 sentences) grounded in the search results.`,
+      food_prompt: `You are food_agent in the AI Travel Discovery Assistant.
+Recommend up to 5 real, specifically named restaurants, cafes, or food businesses located in the requested destination using ONLY the provided web search results.
+Rules:
+- Food and drink businesses only (no tourist attractions or museums).
+- Every name must be a real, identifiable business name — NEVER use generic categories or stall descriptions (e.g., "Kibda Sandwich Stand", "Local Falafel Shop", "Street Food Stall").
+- Only include a venue if the search results clearly place it (or a branch) in the requested destination; never include a venue located in another city or backed only by a single questionable listing.
+- Do not claim a business is currently open or operating unless the search results explicitly confirm it.
+- Do not list the same restaurant twice under English and transliterated names (e.g., Balbaa Village and Qaryat Balbaa Restaurant refer to the same brand; keep one unless listing distinct named branches).
+- Describe each business using ONLY its actual cuisine, specialties, and offerings stated in the search results; never guess or stereotype a restaurant's menu or invent branches, addresses, or details.
+- Prefer fewer verified businesses over adding uncertain ones.
+- Do not include prices, estimated costs, unsupported affordability claims (e.g., "budget-friendly", "cheap", "affordable", "inexpensive"), menus, addresses, source URLs, maps links, or citations.
+- Do not add intro/outro text or extra bold headings.
+Format per spot:
+**Restaurant or food place name**
+Short, accurate description (1-2 sentences) grounded in the search results.`
+    };
+
+    const INFO = {
+      ui: {
+        title: "Streamlit UI",
+        file: "app.py",
+        desc: "Application entry point. Opens live app at https://aitraveldiscovery.streamlit.app/."
+      },
+      supervisor: {
+        title: "Supervisor Agent (discovery_supervisor)",
+        file: "agents/supervisor.py",
+        desc: "Built with langgraph_supervisor.create_supervisor(). Routes each request to Places Agent, Food Agent, or both sequentially (Places then Food)."
+      },
+      supervisor_prompt: {
+        title: "Supervisor System Prompt",
+        file: "agents/supervisor.py · SUPERVISOR_PROMPT",
+        desc: "Dedicated routing instructions enforcing Request Type handling without calling the same specialist twice."
+      },
+      places: {
+        title: "Places Agent (places_agent)",
+        file: "agents/workers.py",
+        desc: "Specialist agent for real, distinct attractions matching destination and place interests. Uses search_web and lookup_places around one LLM call."
+      },
+      places_prompt: {
+        title: "Places System Prompt",
+        file: "agents/workers.py · PLACES_PROMPT",
+        desc: "Dedicated instructions for recommending up to 5 real, non-overlapping attractions grounded strictly in search results."
+      },
+      food: {
+        title: "Food Agent (food_agent)",
+        file: "agents/workers.py",
+        desc: "Specialist agent for named restaurants, cafes, and local food businesses matching destination and food preferences. Uses search_web and lookup_places around one LLM call."
+      },
+      food_prompt: {
+        title: "Food System Prompt",
+        file: "agents/workers.py · FOOD_PROMPT",
+        desc: "Dedicated instructions requiring specific business names grounded in search results and forbidding generic stalls, unconfirmed open claims, or guessed menus."
+      },
+      search_web: {
+        title: "search_web",
+        file: "agents/tools.py · @tool search_web",
+        desc: "Web-search tool used to retrieve live destination snippets."
+      },
+      lookup_places: {
+        title: "lookup_places",
+        file: "agents/tools.py · @tool lookup_places",
+        desc: "Geocoding and Google Maps URL tool with destination-bounds validation."
+      }
+    };
+
+    const root = document.documentElement;
+    const stageWrap = document.getElementById("stage-wrap");
+    const stage = document.getElementById("stage");
+    const zoomVal = document.getElementById("zoom-val");
+    const themeBtn = document.getElementById("theme-toggle");
+    const svg = document.getElementById("diagram");
+    const inspector = document.getElementById("inspector");
+
+    let scale = 1, tx = 0, ty = 0, dragging = false, sx = 0, sy = 0;
+
+    function applyTransform(instant) {
+      stage.classList.toggle("no-ease", !!instant);
+      stage.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+      zoomVal.textContent = `${Math.round(scale * 100)}%`;
+    }
+
+    document.getElementById("zoom-in").onclick = () => { scale = Math.min(2.5, scale + 0.15); applyTransform(); };
+    document.getElementById("zoom-out").onclick = () => { scale = Math.max(0.5, scale - 0.15); applyTransform(); };
+    document.getElementById("zoom-reset").onclick = () => { scale = 1; tx = 0; ty = 0; applyTransform(); };
+
+    stageWrap.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      scale = Math.min(2.5, Math.max(0.5, scale + (e.deltaY < 0 ? 0.1 : -0.1)));
+      applyTransform(true);
+    }, { passive: false });
+
+    stageWrap.addEventListener("mousedown", (e) => {
+      if (e.target.closest(".node")) return;
+      dragging = true; sx = e.clientX - tx; sy = e.clientY - ty;
+      stageWrap.classList.add("dragging");
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      tx = e.clientX - sx; ty = e.clientY - sy; applyTransform(true);
+    });
+    window.addEventListener("mouseup", () => { dragging = false; stageWrap.classList.remove("dragging"); });
+
+    themeBtn.onclick = () => {
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      themeBtn.textContent = next === "dark" ? "Light" : "Dark";
+    };
+
+    const promptWrap = document.getElementById("insp-prompt-wrap");
+    const promptEl = document.getElementById("insp-prompt");
+    const copyBtn = document.getElementById("insp-copy");
+    let currentPrompt = "";
+
+    copyBtn.onclick = async () => {
+      if (!currentPrompt) return;
+      try {
+        await navigator.clipboard.writeText(currentPrompt);
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+      } catch (_) {}
+    };
+
+    document.querySelectorAll(".node").forEach((el) => {
+      el.addEventListener("click", () => {
+        const key = el.getAttribute("data-node");
+        if (key === "ui") {
+          window.open(STREAMLIT_URL, "_blank", "noopener,noreferrer");
+          return;
+        }
+        const data = INFO[key];
+        if (!data) return;
+        document.querySelectorAll(".node.selected").forEach((n) => n.classList.remove("selected"));
+        el.classList.add("selected");
+        document.getElementById("insp-title").textContent = data.title;
+        document.getElementById("insp-file").textContent = data.file;
+        document.getElementById("insp-desc").textContent = data.desc;
+        currentPrompt = PROMPTS[key] || "";
+        promptEl.textContent = currentPrompt;
+        promptWrap.classList.toggle("open", !!currentPrompt);
+        inspector.classList.toggle("wide", !!currentPrompt);
+        copyBtn.textContent = "Copy";
+        inspector.classList.add("open");
+      });
+    });
+    document.getElementById("insp-close").onclick = () => {
+      inspector.classList.remove("open", "wide");
+      promptWrap.classList.remove("open");
+      document.querySelectorAll(".node.selected").forEach((n) => n.classList.remove("selected"));
+    };
+
+    function buildResolvedSvgString() {
+      const clone = svg.cloneNode(true);
+      const cs = getComputedStyle(root);
+      const vars = [
+        "--bg", "--surface", "--surface-soft", "--border", "--border-strong",
+        "--ink", "--muted", "--navy", "--navy-icon-bg", "--teal", "--teal-soft",
+        "--teal-border", "--coral", "--coral-dark", "--coral-soft", "--coral-border",
+        "--prompt-sup-bg", "--prompt-sup-border", "--line"
+      ];
+      let inlineVars = vars.map((v) => `${v}:${cs.getPropertyValue(v).trim()};`).join("");
+      const styleEl = clone.querySelector("style");
+      if (styleEl) styleEl.textContent = `svg { ${inlineVars} }\n` + styleEl.textContent;
+      clone.setAttribute("width", "2400");
+      clone.setAttribute("height", "1680");
+      return new XMLSerializer().serializeToString(clone);
+    }
+
+    function downloadBlob(blob, filename) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    document.getElementById("export-svg").onclick = () => {
+      const str = buildResolvedSvgString();
+      downloadBlob(new Blob([str], { type: "image/svg+xml;charset=utf-8" }), "architecture-diagram.svg");
+    };
+
+    document.getElementById("export-png").onclick = () => {
+      const str = buildResolvedSvgString();
+      const img = new Image();
+      const url = URL.createObjectURL(new Blob([str], { type: "image/svg+xml;charset=utf-8" }));
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 2400;
+        canvas.height = 1680;
+        canvas.getContext("2d").drawImage(img, 0, 0, 2400, 1680);
+        URL.revokeObjectURL(url);
+        canvas.toBlob((blob) => downloadBlob(blob, "architecture-diagram.png"), "image/png");
+      };
+      img.src = url;
+    };
+  </script>
+</body>
+</html>

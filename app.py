@@ -59,9 +59,9 @@ FOOD_CATEGORIES: dict[str, list[str]] = {
     ],
 }
 AGENT_OPTIONS = {
-    "Places Agent": "places",
-    "Food Agent": "food",
     "Both Agents": "both",
+    "Places Only": "places",
+    "Food Only": "food",
 }
 REQUEST_TYPE_LABELS = {"both": "Places & Food", "places": "Places Only", "food": "Food Only"}
 CARD_CONFIG = {
@@ -168,7 +168,7 @@ def _inject_styles() -> None:
         }
         #MainMenu, footer, [data-testid="stToolbar"] { visibility: hidden; }
         [data-testid="stHeader"] { background: transparent; }
-        .block-container { max-width: 1020px; padding: 1.5rem 1.5rem 3.25rem; box-sizing: border-box; }
+        .block-container { max-width: 1120px; padding: 1.5rem 1.5rem 3.25rem; box-sizing: border-box; }
         /* Hero */
         .hero-banner {
             position: relative; overflow: hidden; box-sizing: border-box; max-width: 100%;
@@ -251,6 +251,32 @@ def _inject_styles() -> None:
         .badge-places, .chip-places { background: var(--teal-soft); color: var(--teal); }
         .badge-food, .chip-food { background: var(--terracotta-soft); color: var(--terracotta-dark); }
         .badge-both { background: #E6ECF3; color: var(--navy-deep); }
+        .badge-inactive { background: #E6EAEF; color: var(--muted); }
+        .dot-inactive { background: #94A3B8; }
+        /* Side-by-side agent selector cards */
+        :is(.st-key-places_agent_active, .st-key-food_agent_active, .st-key-places_agent_inactive, .st-key-food_agent_inactive) {
+            border-radius: 16px; padding: 1.05rem 1.15rem 1.1rem; box-sizing: border-box; height: 100%;
+            transition: border-color 0.2s ease, background 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease;
+        }
+        .st-key-places_agent_active {
+            background: #FBFDFC;
+            border: 1.5px solid rgba(15, 118, 110, 0.34); border-top: 3.5px solid var(--teal);
+            box-shadow: 0 6px 20px rgba(15, 118, 110, 0.08);
+        }
+        .st-key-food_agent_active {
+            background: #FFFCFA;
+            border: 1.5px solid rgba(212, 98, 42, 0.34); border-top: 3.5px solid var(--terracotta);
+            box-shadow: 0 6px 20px rgba(212, 98, 42, 0.08);
+        }
+        :is(.st-key-places_agent_inactive, .st-key-food_agent_inactive) {
+            background: #F4F2ED; border: 1px solid #DFD9CE; border-top: 3.5px solid #CBD5E1;
+            opacity: 0.62; box-shadow: none;
+        }
+        .agent-card-head {
+            display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+            gap: 0.45rem; padding-bottom: 0.55rem; margin-bottom: 0.25rem; border-bottom: 1px solid rgba(11, 31, 58, 0.07);
+        }
+        .agent-card-sub { font-size: 0.78rem; color: var(--muted); margin: 0 0 0.35rem; }
         /* Destination & optional custom preference inputs */
         :is(.st-key-destination_input, .st-key-places_other, .st-key-food_other) [data-baseweb="input"] {
             background: var(--input-bg) !important; border: 1.5px solid var(--border-strong) !important;
@@ -508,20 +534,6 @@ def _render_empty_state() -> None:
     )
 
 
-def _render_pref_header(title: str, badge: str, dot_class: str, badge_class: str) -> None:
-    _render_html(
-        f"""
-        <div class="pref-header">
-            <span class="pref-title-wrap">
-                <span class="pref-dot {dot_class}"></span>
-                <span class="pref-title">{html.escape(title)}</span>
-            </span>
-            <span class="pref-badge {badge_class}">{html.escape(badge)}</span>
-        </div>
-        """
-    )
-
-
 def _select_agent() -> str:
     options = list(AGENT_OPTIONS)
     if hasattr(st, "segmented_control"):
@@ -534,7 +546,7 @@ def _select_agent() -> str:
     return st.radio("Choose an agent", options, index=0, horizontal=True, key="agent_selector", label_visibility="collapsed")
 
 
-def _select_preferences(label: str, options: list[str], key: str) -> list[str]:
+def _select_preferences(label: str, options: list[str], key: str, *, disabled: bool = False) -> list[str]:
     if hasattr(st, "pills"):
         params = inspect.signature(st.pills).parameters
         kwargs: dict = {"options": options, "selection_mode": "multi", "key": key, "label_visibility": "collapsed"}
@@ -542,33 +554,62 @@ def _select_preferences(label: str, options: list[str], key: str) -> list[str]:
             kwargs["wrap"] = True
         if "width" in params:
             kwargs["width"] = "stretch"
+        if "disabled" in params:
+            kwargs["disabled"] = disabled
         selected = st.pills(label, **kwargs)
         return list(selected) if selected else []
 
     cols = st.columns(2)
-    return [opt for idx, opt in enumerate(options) if cols[idx % 2].checkbox(opt, key=f"{key}_{idx}")]
+    return [opt for idx, opt in enumerate(options) if cols[idx % 2].checkbox(opt, key=f"{key}_{idx}", disabled=disabled)]
 
 
 def _select_categorized_preferences(
     categories: dict[str, list[str]],
     key_prefix: str,
     other_placeholder: str,
+    *,
+    disabled: bool = False,
 ) -> list[str]:
     selected: list[str] = []
     container = st.container(key=f"{key_prefix}_prefs") if "key" in inspect.signature(st.container).parameters else st.container()
     with container:
         for idx, (category_name, options) in enumerate(categories.items()):
             _render_html(f'<div class="pref-cat-label">{html.escape(category_name)}</div>')
-            selected.extend(_select_preferences(category_name, options, f"{key_prefix}_cat_{idx}"))
+            selected.extend(_select_preferences(category_name, options, f"{key_prefix}_cat_{idx}", disabled=disabled))
         _render_html('<div class="pref-cat-label">Other (optional)</div>')
         other_text = st.text_input(
             "Other",
             placeholder=other_placeholder,
             key=f"{key_prefix}_other",
             label_visibility="collapsed",
+            disabled=disabled,
         )
     custom_items = [item.strip() for item in other_text.split(",") if item.strip()]
     return list(dict.fromkeys([*selected, *custom_items]))
+
+
+def _render_agent_card(
+    kind: str,
+    title: str,
+    active_sub: str,
+    categories: dict[str, list[str]],
+    other_placeholder: str,
+    is_active: bool,
+) -> list[str]:
+    state_suffix = "active" if is_active else "inactive"
+    dot_cls = f"dot-{kind}" if is_active else "dot-inactive"
+    badge_cls = f"badge-{kind}" if is_active else "badge-inactive"
+    badge_text = "Active" if is_active else "Inactive"
+    sub_text = active_sub if is_active else "Inactive — will not run"
+    with _card_container(f"{kind}_agent_{state_suffix}"):
+        _render_html(
+            f'<div class="agent-card-head">'
+            f'<span class="pref-title-wrap"><span class="pref-dot {dot_cls}"></span>'
+            f'<span class="pref-title">{html.escape(title)}</span></span>'
+            f'<span class="pref-badge {badge_cls}">{badge_text}</span>'
+            f'</div><p class="agent-card-sub">{html.escape(sub_text)}</p>'
+        )
+        return _select_categorized_preferences(categories, kind, other_placeholder, disabled=not is_active)
 
 
 def _discover_button(label: str, key: str, disabled: bool = False) -> bool:
@@ -779,33 +820,38 @@ def main() -> None:
 
     with _card_container("discovery_card"):
         _render_html(
-            '<div class="field-row"><span class="field-label-wrap"><span class="step-num">1</span><span class="field-label">Choose an agent</span></span><span class="field-hint">Run Places, Food, or Both Agents</span></div>'
+            '<div class="field-row"><span class="field-label-wrap"><span class="step-num">1</span><span class="field-label">Choose agents</span></span><span class="field-hint">Select Both Agents, Places Only, or Food Only</span></div>'
         )
         selected_agent = _select_agent()
         request_type = AGENT_OPTIONS[selected_agent]
+        places_active = request_type in ("both", "places")
+        food_active = request_type in ("both", "food")
 
         with _discovery_form("discovery_form"):
             _render_html(
                 '<div class="card-divider"></div><div class="field-row"><span class="field-label-wrap"><span class="step-num">2</span><span class="field-label">Destination</span></span><span class="field-hint">City, region, or country</span></div>'
             )
             destination = st.text_input("Destination", placeholder="e.g. Rome, Italy", key="destination_input", label_visibility="collapsed")
-            _render_html('<div class="card-divider"></div><div class="field-row"><span class="field-label-wrap"><span class="step-num">3</span><span class="field-label">Preferences</span></span><span class="field-hint">Optional &mdash; pick any or leave blank</span></div>')
+            _render_html('<div class="card-divider"></div><div class="field-row"><span class="field-label-wrap"><span class="step-num">3</span><span class="field-label">Agents &amp; Preferences</span></span><span class="field-hint">Optional &mdash; only active agents run</span></div>')
 
-            selected_places: list[str] = []
-            selected_food: list[str] = []
-            if request_type in ("places", "both"):
-                _render_pref_header("Places preferences", "Attractions & Sightseeing", "dot-places", "badge-places")
-                selected_places = _select_categorized_preferences(
-                    PLACES_CATEGORIES,
+            col_places, col_food = st.columns(2, gap="medium")
+            with col_places:
+                selected_places = _render_agent_card(
                     "places",
+                    "Places Agent",
+                    "Attractions & sightseeing preferences",
+                    PLACES_CATEGORIES,
                     "e.g. rooftop views, vintage bookstores, street art",
+                    is_active=places_active,
                 )
-            if request_type in ("food", "both"):
-                _render_pref_header("Food preferences", "Dining & Local Flavors", "dot-food", "badge-food")
-                selected_food = _select_categorized_preferences(
-                    FOOD_CATEGORIES,
+            with col_food:
+                selected_food = _render_agent_card(
                     "food",
+                    "Food Agent",
+                    "Dining & local flavor preferences",
+                    FOOD_CATEGORIES,
                     "e.g. gluten-free, ramen, rooftop brunch",
+                    is_active=food_active,
                 )
 
             _render_html('<div class="cta-spacer"></div>')
