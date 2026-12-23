@@ -5,7 +5,6 @@ import time
 import uuid
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.graph import END
 from langgraph_supervisor import create_supervisor
 from agents.tools import get_tool_metrics, reset_tool_metrics
 from agents.workers import create_workers
@@ -13,18 +12,17 @@ from core.models import AgentStepTrace, DiscoveryInput, DiscoveryResponse, Disco
 from infra.config import get_settings
 from infra.llm import get_llm
 
-SUPERVISOR_PROMPT = """You are discovery_supervisor for the AI Travel Discovery Assistant, coordinating `places_agent` and `food_agent`.
+SUPERVISOR_PROMPT = """You are discovery_supervisor for the AI Travel Discovery Assistant, coordinating available specialist workers (`places_agent`, `food_agent`).
 Follow `Request Type` strictly:
-- `places`: call `transfer_to_places_agent` once.
-- `food`: call `transfer_to_food_agent` once.
-- `both`: call `transfer_to_places_agent` first; after it finishes, call `transfer_to_food_agent` once. Mentioning food in `places_agent`'s response never counts as completing `food`.
-Do not call the same specialist twice."""
+- `places`: call `transfer_to_places_agent` once, then stop and return a brief final response.
+- `food`: call `transfer_to_food_agent` once, then stop and return a brief final response.
+- `both`: call `transfer_to_places_agent` first; after it finishes, call `transfer_to_food_agent` once; after both finish, return a brief final response combining both results. Mentioning food in `places_agent`'s response never counts as completing `food`.
+Only call transfer tools that are provided to you, and never call the same specialist twice."""
 
 _BLOCKED_PREFIXES = ("ticket price", "entrance fee", "price:", "price :", "source:", "source :", "source url")
 _MAPS_RE = re.compile(
     r"\[[^\]]*\]\(\s*<?(https://www\.google\.com/maps/[^\s)<>\"']+)>?\s*\)|<?(https://www\.google\.com/maps/[^\s)<>\]\"']+)>?"
 )
-_REQ_TYPE_RE = re.compile(r"^- Request Type:\s*(places|food|both)\s*$", re.MULTILINE)
 
 def clean_recommendation_lines(text: str | None) -> str | None:
     """Drop ticket-price, entrance-fee, price, and source-citation lines from results."""
@@ -44,24 +42,38 @@ def _format_google_maps_links(text: str | None) -> str | None:
         text,
     )
 
-def _after_specialist(state: dict) -> str:
-    """Stop once all requested specialists have responded; otherwise return to supervisor."""
-    msgs = state.get("messages", [])
-    req = next((m[1] for msg in msgs if isinstance(msg, HumanMessage) and (m := _REQ_TYPE_RE.search(str(msg.content)))), "both")
-    required = {"places_agent", "food_agent"} if req == "both" else {f"{req}_agent"}
-    done = {msg.name for msg in msgs if isinstance(msg, AIMessage) and msg.name in required and not msg.tool_calls}
-    return END if required <= done else "discovery_supervisor"
+def _filter_recommendations(text: str | None) -> str | None:
+    """Drop duplicate venue titles and blocks explicitly marked permanently closed."""
+    if not text:
+        return text
+    matches = list(re.finditer(r"^\s*(?:[-*]|\d+\.)?\s*\*\*([^*\n]+)\*\*", text, re.MULTILINE))
+    if not matches:
+        return text
+    seen: set[str] = set()
+    kept: list[str] = []
+    for i, m in enumerate(matches):
+        block = text[m.start():matches[i + 1].start() if i + 1 < len(matches) else len(text)].strip()
+        key = " ".join(m.group(1).lower().split())
+        low = block.lower()
+        if key in seen or ("permanently closed" in low and "not permanently closed" not in low):
+            continue
+        seen.add(key)
+        kept.append(block)
+    return "\n\n".join(kept) or None
 
-def build_discovery_graph(llm: BaseChatModel):
-    """Build and compile the sequential two-agent LangGraph Supervisor workflow."""
-    builder = create_supervisor(
-        agents=create_workers(llm), model=llm, prompt=SUPERVISOR_PROMPT,
-        supervisor_name="discovery_supervisor", output_mode="last_message", include_agent_name="inline",
-    )
-    for agent_name in ("places_agent", "food_agent"):
-        builder.edges.discard((agent_name, "discovery_supervisor"))
-        builder.add_conditional_edges(agent_name, _after_specialist, ["discovery_supervisor", END])
-    return builder.compile()
+def build_discovery_graph(llm: BaseChatModel, request_type: str = "both"):
+    """Build and compile the LangGraph Supervisor workflow for the selected workers."""
+    workers = create_workers(llm)
+    if request_type in ("places", "food"):
+        workers = [w for w in workers if w.name == f"{request_type}_agent"]
+    return create_supervisor(
+        workers,
+        model=llm,
+        prompt=SUPERVISOR_PROMPT,
+        supervisor_name="discovery_supervisor",
+        output_mode="last_message",
+        include_agent_name="inline",
+    ).compile()
 
 def run_discovery_assistant(
     request: DiscoveryInput,
@@ -85,7 +97,7 @@ def run_discovery_assistant(
     ]
 
     t0 = time.perf_counter()
-    graph = build_discovery_graph(llm)
+    graph = build_discovery_graph(llm, request_type=rt)
     payload, cfg = {"messages": [HumanMessage(content="\n".join(prompt_lines))]}, {"recursion_limit": get_settings().max_agent_steps}
     if on_update is None:
         state = graph.invoke(payload, config=cfg)
@@ -97,11 +109,11 @@ def run_discovery_assistant(
     messages = state.get("messages", [])
 
     outputs = {
-        key: clean_recommendation_lines(_format_google_maps_links(next(
+        key: _filter_recommendations(clean_recommendation_lines(_format_google_maps_links(next(
             (str(m.content).strip() for m in reversed(messages)
              if isinstance(m, AIMessage) and m.name == f"{key}_agent" and not m.tool_calls and sum(c.isalnum() for c in str(m.content or "")) >= 5),
             None,
-        ))) if rt in ("both", key) else None
+        )))) if rt in ("both", key) else None
         for key in ("places", "food")
     }
     trace = [

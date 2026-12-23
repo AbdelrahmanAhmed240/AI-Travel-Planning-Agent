@@ -10,8 +10,8 @@ An AI-powered travel discovery assistant that helps users discover real places a
 
 - Discover up to 5 real, distinct attractions tailored to user interests, or up to 5 specifically named restaurants, cafes, and local food spots (places only, food only, or both).
 - **Groq primary + Gemini automatic fallback** (`openai/gpt-oss-120b` with `reasoning_effort="low"`, automatically falling back to `gemini-3.5-flash-lite` on errors, timeouts, or HTTP 429 rate limits).
-- **Fast single-call specialists:** each specialist runs `search_web` in Python, makes one LLM call to generate grounded recommendations, and runs `lookup_places` in Python to verify and attach Google Maps links (`places=2`, `food=2`, `both=4` logical LLM calls).
-- **Geographic validation & deduplication:** validates geocoded coordinates against the requested destination's country and a 60 km radius, separates `outside_destination` from failed lookups, requires multi-source search corroboration (`>= 2` distinct snippet lines) when coordinates cannot be verified, filters generic food labels, and deduplicates overlapping sites/brand variants.
+- **Tool-calling specialists (`create_agent`):** `places_agent` and `food_agent` each use `langchain.agents.create_agent()` with `search_web` and `lookup_places`, guarded by `ToolCallLimitMiddleware(run_limit=1)` per tool (`~5` LLM calls for `places` or `food`, `~9` LLM calls for `both` including the final supervisor turn).
+- **Destination validation & safeguards:** `lookup_places` validates geocoded coordinates against the requested destination's country code and a 60 km radius, returning `outside_destination: true` and `map_url: null` for out-of-destination matches. `_filter_recommendations()` in `supervisor.py` drops exact normalized duplicate titles and blocks explicitly marked `"permanently closed"` (excluding `"not permanently closed"`). Generic-name, branch-level, and operating-status rules live in each worker's system prompt.
 - **Live streaming Streamlit UI (`app.py`):** immediate submit feedback, animated loading cards, real incremental updates via `on_update` (`stream_mode="values"`), categorized multi-select preferences, responsive recommendation cards, and a 5-minute session cache.
 - **CLI entrypoint (`main.py`):** runs sample cases with execution traces and per-provider/per-agent timing metrics.
 
@@ -19,20 +19,20 @@ An AI-powered travel discovery assistant that helps users discover real places a
 
 ## Multi-Agent Architecture
 
-`discovery_supervisor` (built with `langgraph_supervisor.create_supervisor()`) coordinates two specialist agents implemented as single-node LangGraph `StateGraph`s:
+`discovery_supervisor` uses the native `langgraph_supervisor.create_supervisor(...).compile()` workflow to coordinate two independent specialist workers built with `langchain.agents.create_agent()`:
 
-- **`discovery_supervisor`** — Handles LLM-based handoffs based on `request_type` (`places`, `food`, or sequential `places` → `food` for `both`). A conditional stop edge (`_after_specialist()`) ends the graph once all requested specialists respond, skipping any redundant final confirmation LLM call.
-- **`places_agent`** — Calls `search_web` and `lookup_places` directly in Python around a single LLM call to return grounded attractions with verified or destination-qualified Google Maps links.
-- **`food_agent`** — Same single-call pipeline for named restaurants, cafes, and local food businesses, with generic-name filtering and multi-source corroboration for unverified venues.
+- **`discovery_supervisor`** — Receives only the selected worker(s) for each `request_type` (`places` → `[places_agent]`, `food` → `[food_agent]`, `both` → `[places_agent, food_agent]`), so unselected workers and handoff tools do not exist in the compiled graph. Uses `output_mode="last_message"` and `include_agent_name="inline"`, handles sequential `places` → `food` handoffs for `both`, and returns a final supervisor message once the requested worker(s) finish.
+- **`places_agent`** — `create_agent()` worker with `PLACES_PROMPT`, `[search_web, lookup_places]`, and fresh `ToolCallLimitMiddleware(run_limit=1)` limits for each tool. Requests `search_web`, then `lookup_places` for grounded candidates, and returns formatted attractions with exact Google Maps links.
+- **`food_agent`** — `create_agent()` worker with `FOOD_PROMPT`, `[search_web, lookup_places]`, and fresh `ToolCallLimitMiddleware(run_limit=1)` limits for each tool. Same tool-calling flow for named restaurants, cafes, and local food businesses.
 
 ```mermaid
 flowchart TD
-    U["User Request (DiscoveryInput)"] --> S["discovery_supervisor"]
-    S -->|"places or both (first)"| P["places_agent (search_web → 1 LLM call → lookup_places)"]
-    P -->|"both: return to supervisor"| S
-    S -->|"food or both (second)"| F["food_agent (search_web → 1 LLM call → lookup_places)"]
-    P -->|"places: done"| R["DiscoveryResult"]
-    F -->|"food or both: done"| R
+    U["User Request (DiscoveryInput)"] --> S["discovery_supervisor (create_supervisor)"]
+    S -->|"places or both (first)"| P["places_agent (create_agent: search_web → lookup_places)"]
+    P -->|"return to supervisor"| S
+    S -->|"food or both (second)"| F["food_agent (create_agent: search_web → lookup_places)"]
+    F -->|"return to supervisor"| S
+    S -->|"final response + post-filtering"| R["DiscoveryResult"]
 ```
 
 ---
@@ -43,9 +43,9 @@ flowchart TD
 .
 ├── agents/
 │   ├── __init__.py       # Package description
-│   ├── supervisor.py     # discovery_supervisor, _after_specialist(), build_discovery_graph(), run_discovery_assistant()
-│   ├── tools.py          # search_web (Tavily/DuckDuckGo) and lookup_places (Geoapify/Nominatim) with caching & bounds checks
-│   └── workers.py        # Single-call places_agent and food_agent with verification & deduplication
+│   ├── supervisor.py     # Native create_supervisor() graph, _filter_recommendations(), build_discovery_graph(), run_discovery_assistant()
+│   ├── tools.py          # search_web (Tavily/DuckDuckGo, 6×450 chars) and lookup_places (Geoapify/Nominatim) with caching & bounds checks
+│   └── workers.py        # create_agent() places_agent and food_agent with ToolCallLimitMiddleware(run_limit=1)
 ├── core/
 │   ├── __init__.py       # Package description
 │   └── models.py         # DiscoveryInput, DiscoveryResponse, AgentStepTrace, DiscoveryResult
@@ -152,7 +152,7 @@ All settings are loaded centrally in `infra/config.py`:
 streamlit run app.py
 ```
 
-Choose **Places Agent**, **Food Agent**, or **Both Agents**, enter a destination, select optional preferences, and click **Discover Recommendations**. Results stream live as each agent completes (for **Both**, Places cards appear while Food is still running).
+Choose **Both Agents**, **Places Only**, or **Food Only**, enter a destination, select optional preferences, and click **Discover Recommendations**. Results stream live as each agent completes (for **Both Agents**, Places cards appear while Food is still running).
 
 ### CLI
 
@@ -208,15 +208,15 @@ Iconic Parisian patisserie known for inventive macarons and signature seasonal p
 Map: [View on Google Maps](https://www.google.com/maps/search/?api=1&query=48.845029,2.374223)
 ```
 
-When exact coordinates cannot be verified (but the venue passes destination-specific multi-source corroboration), the link uses a full destination-qualified Google Maps search query (for example, `Library of Alexandria, Alexandria, Egypt`) rather than invented coordinates.
+When exact coordinates cannot be verified (and the match is not flagged as `outside_destination`), `lookup_places` returns a destination-qualified Google Maps search query (for example, `Library of Alexandria, Alexandria, Egypt`) rather than invented coordinates.
 
 ---
 
 ## Limitations
 
-- Recommendation quality and coverage depend on the configured search and geocoding providers (`TAVILY_API_KEY`, `GEOAPIFY_API_KEY`) and free fallbacks (DuckDuckGo, OpenStreetMap Nominatim).
-- Results do not guarantee current opening hours, menus, or operating status.
-- Unverified venues require corroboration across at least two distinct search-result lines linked to the requested city; venues confirmed outside the destination country or 60 km radius are rejected.
+- Recommendation quality and coverage depend on the configured search and geocoding providers (`TAVILY_API_KEY`, `GEOAPIFY_API_KEY`) and free fallbacks (DuckDuckGo, OpenStreetMap Nominatim). `search_web` is capped at 6 results × 450 characters to limit token usage.
+- Results do not guarantee current opening hours, menus, or live operating status. Neither Tavily/DuckDuckGo nor Geoapify/Nominatim returns a structured `permanently_closed` field.
+- Deterministic Python checks cover destination bounds (`outside_destination` returns `map_url: null` for matches outside the destination country or 60 km radius), exact normalized duplicate titles, and explicit `"permanently closed"` wording in a recommendation's text. Generic-name avoidance, branch-specific closures hidden in raw snippets, and non-exact/transliterated duplicate avoidance rely on the worker system prompts.
 - Prices, fees, addresses, and source citations are intentionally omitted from recommendations.
 - The assistant does not generate itineraries, calculate budgets, plan transportation, or make bookings.
 

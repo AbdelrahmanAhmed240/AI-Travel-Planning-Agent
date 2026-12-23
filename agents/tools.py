@@ -11,19 +11,13 @@ import requests
 from langchain_core.tools import tool
 from infra.config import get_settings
 
-TIMEOUT, NOMINATIM_BUDGET_SECONDS, MAX_WEB_RESULTS, MAX_SNIPPET_CHARS, MAX_PLACES = (2, 4), 3.5, 5, 400, 5
+TIMEOUT, NOMINATIM_BUDGET_SECONDS, MAX_WEB_RESULTS, MAX_SNIPPET_CHARS, MAX_PLACES = (2, 4), 3.5, 6, 450, 8
 MAX_PLACE_DISTANCE_KM, WEB_CACHE_TTL_SECONDS, WEB_CACHE_MAX_ENTRIES, GEOCODE_CACHE_MAX_ENTRIES = 60.0, 300, 64, 256
 HEADERS = {"User-Agent": "ai-travel-discovery-assistant/1.0"}
 _BROAD_AREA_TYPES = {"country", "state", "county", "city", "town", "village", "municipality", "postcode"}
 _IGNORED_MATCH_TOKENS = {
-    "the", "of", "in", "at", "and", "de", "du", "da", "la", "le", "les", "des", "au", "aux", "el", "al",
-    "museum", "musee", "cafe", "restaurant", "hotel", "bakery", "patisserie", "shop", "bar", "bistro",
-    "brasserie", "palace", "palais", "tower", "tour", "park", "parc", "garden", "jardin", "church", "temple",
-    "shrine", "square", "place", "cathedral", "house", "maison", "center", "centre", "fountain", "fontana",
-    "chapel", "cappella", "mosque", "citadel", "bazaar", "market", "souk", "pyramid", "pyramids", "ruins",
-    "forum", "basilica", "abbey", "castle", "chateau", "fort", "bridge", "plaza", "piazza", "street", "road",
-    "tearoom", "pizzeria", "trattoria", "osteria", "gelateria", "ramen", "sushi", "koshary", "koshari",
-    "grill", "kitchen", "coffee", "roasters",
+    "the", "of", "in", "at", "and", "de", "du", "la", "le", "les", "el", "al",
+    "museum", "musee", "palace", "palais", "cafe", "restaurant",
 }
 _EMPTY_METRICS: dict[str, int | float] = {
     "tool_calls": 0, "external_requests": 0, "external_seconds": 0.0,
@@ -212,9 +206,12 @@ def lookup_places(place_names: list[str], destination: str) -> str:
             allow_net = bool(api_key) or (time.perf_counter() - t_stage) <= NOMINATIM_BUDGET_SECONDS
             geo = _geocode_one(f"{place}, {dest}" if dest else place, api_key, place, dest, allow_net, anchor)
             ok = "error" not in geo
+            outside = False if ok else bool(geo.get("outside_destination"))
             return {
-                "name": place, "map_url": geo["map_url"] if ok else build_google_maps_url(place, dest),
-                "verified_location": ok, "outside_destination": False if ok else bool(geo.get("outside_destination")),
+                "name": place,
+                "map_url": geo["map_url"] if ok else (None if outside else build_google_maps_url(place, dest)),
+                "verified_location": ok,
+                "outside_destination": outside,
             }
 
         if api_key and len(names) > 1:
